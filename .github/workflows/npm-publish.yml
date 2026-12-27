@@ -52,6 +52,11 @@ jobs:
     - name: Run tests
       run: npm test
 
+    # Trusted publishing needs npm 11.5.1 or later; Node 22 ships npm 10.
+    # Updated here, after the tests and before anything is committed.
+    - name: Update npm for trusted publishing
+      run: npm install -g npm@^11.5.1 && npm --version
+
     - name: Configure Git
       run: |
         git config --local user.email "action@github.com"
@@ -130,11 +135,13 @@ jobs:
         NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+    # No npm token: npm exchanges this job's OIDC identity (id-token: write)
+    # for a short-lived credential. The package's trusted publisher on
+    # npmjs.com must name this repository and this workflow file, and allow
+    # "npm publish".
     - name: Publish to NPM
       if: steps.check_version.outputs.exists == 'false'
       run: npm publish --access public --provenance
-      env:
-        NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
     - name: Publish to GitHub Packages
       if: steps.check_version.outputs.exists == 'false'
