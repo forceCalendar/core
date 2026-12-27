@@ -5,6 +5,7 @@
 
 import { ICSParser } from './ICSParser.js';
 import { RecurrenceEngineV2 } from '../events/RecurrenceEngineV2.js';
+import { seriesAnchor, toInstant, toWallClockOccurrence } from '../events/recurrenceBridge.js';
 
 export class ICSHandler {
   constructor(calendar) {
@@ -766,8 +767,17 @@ export class ICSHandler {
         continue;
       }
 
-      // Use RecurrenceEngineV2 to expand occurrences within the date range
-      const occurrences = recurrenceEngine.expandEvent(event, rangeStart, rangeEnd);
+      // Use RecurrenceEngineV2 to expand occurrences within the date range.
+      // The engine works on instants; stored events keep wall-clock dates.
+      const timezone = event.timeZone || 'UTC';
+      const occurrences = recurrenceEngine
+        .expandEvent(
+          seriesAnchor(event),
+          toInstant(rangeStart, timezone),
+          toInstant(rangeEnd, timezone),
+          { timezone }
+        )
+        .map(occurrence => toWallClockOccurrence(occurrence, event, timezone));
 
       // Add each occurrence as a separate event
       for (const occurrence of occurrences) {
@@ -776,6 +786,8 @@ export class ICSHandler {
           id: `${event.id}-${occurrence.start.getTime()}`,
           start: occurrence.start,
           end: occurrence.end,
+          startUTC: occurrence.startUTC,
+          endUTC: occurrence.endUTC,
           recurring: false,
           recurrenceRule: null,
           recurrence: null,

@@ -6,6 +6,7 @@
 import { Calendar } from '../calendar/Calendar.js';
 import { SearchWorkerManager } from '../search/SearchWorkerManager.js';
 import { RecurrenceEngineV2 } from '../events/RecurrenceEngineV2.js';
+import { seriesAnchor, toInstant, toWallClockOccurrence } from '../events/recurrenceBridge.js';
 
 /**
  * @extends {Calendar<import('../types.js').EnhancedCalendarOccurrence>}
@@ -129,27 +130,36 @@ export class EnhancedCalendar extends Calendar {
     // Expand recurring events with enhanced engine
     const expandedOccurrences = [];
 
+    // The range is wall clock in the query timezone, as it is for the
+    // regular events above; the engine works on instants
+    const queryTimezone = options.timezone || this.eventStore.defaultTimezone;
+    const rangeStartUTC = toInstant(rangeStart, queryTimezone);
+    const rangeEndUTC = toInstant(rangeEnd, queryTimezone);
+
     for (const event of recurringEvents) {
       // Look back one event duration so occurrences that began before the
       // range but overlap it are found
-      const duration = Math.max(0, event.end - event.start);
-      const expandStart = new Date(rangeStart.getTime() - duration);
-      const occurrences = this.recurrenceEngine.expandEvent(event, expandStart, rangeEnd, {
+      const anchor = seriesAnchor(event);
+      const timezone = options.timezone || event.timeZone;
+      const duration = Math.max(0, anchor.end - anchor.start);
+      const expandStart = new Date(rangeStartUTC.getTime() - duration);
+      const occurrences = this.recurrenceEngine.expandEvent(anchor, expandStart, rangeEndUTC, {
         maxOccurrences: options.maxOccurrences || 365,
         includeModified: options.includeModified !== false,
         includeCancelled: options.includeCancelled || false,
-        timezone: options.timezone || event.timeZone,
+        timezone,
         handleDST: options.handleDST !== false
       });
 
       for (const occurrence of occurrences) {
-        if (occurrence.end < rangeStart || occurrence.start > rangeEnd) {
+        if (occurrence.end < rangeStartUTC || occurrence.start > rangeEndUTC) {
           continue;
         }
+        const wallClock = toWallClockOccurrence(occurrence, event, timezone);
         expandedOccurrences.push({
-          ...occurrence,
+          ...wallClock,
           isOccurrence: true,
-          occurrenceStart: new Date(occurrence.start)
+          occurrenceStart: new Date(wallClock.start)
         });
       }
     }
@@ -168,8 +178,7 @@ export class EnhancedCalendar extends Calendar {
    * Modify a single occurrence of a recurring event
    */
   modifyOccurrence(eventId, occurrenceDate, modifications) {
-    // Add to modified instances
-    this.recurrenceEngine.addModifiedInstance(eventId, occurrenceDate, modifications);
+    this._storeModification(eventId, occurrenceDate, modifications);
 
     // Emit change event
     this._emit('occurrenceModified', {
@@ -184,7 +193,11 @@ export class EnhancedCalendar extends Calendar {
    */
   cancelOccurrence(eventId, occurrenceDate, reason = 'Cancelled') {
     // Add exception
-    this.recurrenceEngine.addException(eventId, occurrenceDate, reason);
+    this.recurrenceEngine.addException(
+      eventId,
+      this._occurrenceInstant(occurrenceDate, this._seriesTimezone(eventId)),
+      reason
+    );
 
     // Emit change event
     this._emit('occurrenceCancelled', {
@@ -205,8 +218,14 @@ export class EnhancedCalendar extends Calendar {
    * @throws {Error} If no event with the ID exists
    */
   iterateOccurrences(eventId, options = {}) {
+    // Resolve the event and validate the window now, not on the first pull
     const query = this._occurrenceQuery(eventId, options);
-    return this.recurrenceEngine.iterateOccurrences(query.event, query.options);
+    const occurrences = this.recurrenceEngine.iterateOccurrences(query.anchor, query.options);
+    return (function* wallClockOccurrences() {
+      for (const occurrence of occurrences) {
+        yield toWallClockOccurrence(occurrence, query.event, query.options.timezone);
+      }
+    })();
   }
 
   /**
@@ -220,7 +239,8 @@ export class EnhancedCalendar extends Calendar {
    */
   getNextOccurrence(eventId, after = null, options = {}) {
     const query = this._occurrenceQuery(eventId, options);
-    return this.recurrenceEngine.nextOccurrence(query.event, after, query.options);
+    const occurrence = this.recurrenceEngine.nextOccurrence(query.anchor, after, query.options);
+    return occurrence && toWallClockOccurrence(occurrence, query.event, query.options.timezone);
   }
 
   /**
@@ -234,7 +254,9 @@ export class EnhancedCalendar extends Calendar {
    */
   takeOccurrences(eventId, count, options = {}) {
     const query = this._occurrenceQuery(eventId, options);
-    return this.recurrenceEngine.takeOccurrences(query.event, count, query.options);
+    return this.recurrenceEngine
+      .takeOccurrences(query.anchor, count, query.options)
+      .map(occurrence => toWallClockOccurrence(occurrence, query.event, query.options.timezone));
   }
 
   /**
@@ -247,7 +269,50 @@ export class EnhancedCalendar extends Calendar {
     if (!event) {
       throw new Error(`Event with id ${eventId} not found`);
     }
-    return { event, options: { ...options, timezone: options.timezone || event.timeZone } };
+    return {
+      event,
+      // The engine works on instants; results are converted back per occurrence
+      anchor: seriesAnchor(event),
+      options: { ...options, timezone: options.timezone || event.timeZone }
+    };
+  }
+
+  /**
+   * Store an instance modification. The engine keys and applies
+   * modifications as instants; callers pass wall-clock dates like the ones
+   * the calendar hands out.
+   * @private
+   */
+  _storeModification(eventId, occurrenceDate, modifications) {
+    const stored = { ...modifications };
+    const timezone = this._seriesTimezone(eventId);
+    for (const field of ['start', 'end']) {
+      if (stored[field] !== undefined && stored[field] !== null) {
+        stored[field] = this._occurrenceInstant(stored[field], timezone);
+      }
+    }
+    this.recurrenceEngine.addModifiedInstance(
+      eventId,
+      this._occurrenceInstant(occurrenceDate, timezone),
+      stored
+    );
+  }
+
+  /**
+   * Zone a stored series is expanded in, or undefined for an unknown id
+   * @private
+   */
+  _seriesTimezone(eventId) {
+    const event = this.eventStore.getEvent(eventId);
+    return event ? event.timeZone : undefined;
+  }
+
+  /**
+   * Instant for a wall-clock occurrence date of a series
+   * @private
+   */
+  _occurrenceInstant(date, timezone) {
+    return timezone ? toInstant(date, timezone) : new Date(date);
   }
 
   /**
@@ -259,12 +324,20 @@ export class EnhancedCalendar extends Calendar {
       throw new Error('Event not found or not recurring');
     }
 
-    // Get all occurrences in range
-    const occurrences = this.recurrenceEngine.expandEvent(event, dateRange.start, dateRange.end);
+    // Get all occurrences in range (a wall-clock range in the event's zone)
+    const occurrences = this.recurrenceEngine.expandEvent(
+      seriesAnchor(event),
+      toInstant(dateRange.start, event.timeZone),
+      toInstant(dateRange.end, event.timeZone)
+    );
 
     // Apply modifications to each
     for (const occurrence of occurrences) {
-      this.recurrenceEngine.addModifiedInstance(eventId, occurrence.start, modifications);
+      this._storeModification(
+        eventId,
+        toWallClockOccurrence(occurrence, event, event.timeZone).start,
+        modifications
+      );
     }
 
     // Emit bulk change event

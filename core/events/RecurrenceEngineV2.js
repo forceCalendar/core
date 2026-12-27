@@ -606,8 +606,9 @@ export class RecurrenceEngineV2 {
       title: event.title,
       start,
       end,
-      startUTC: this.tzManager.toUTC(start, timezone),
-      endUTC: this.tzManager.toUTC(end, timezone),
+      // start and end are instants already
+      startUTC: new Date(start),
+      endUTC: new Date(end),
       timezone,
       originalStart: event.start,
       allDay: event.allDay,
