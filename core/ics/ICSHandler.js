@@ -775,7 +775,7 @@ export class ICSHandler {
           seriesAnchor(event),
           toInstant(rangeStart, timezone),
           toInstant(rangeEnd, timezone),
-          { timezone }
+          { timezone, maxOccurrences: RecurrenceEngineV2.MAX_OCCURRENCES_HARD_LIMIT }
         )
         .map(occurrence => toWallClockOccurrence(occurrence, event, timezone));
 

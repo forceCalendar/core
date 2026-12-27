@@ -12,6 +12,31 @@ const DAY = 86400000;
 
 const WEEKDAYS = { SU: 0, MO: 1, TU: 2, WE: 3, TH: 4, FR: 5, SA: 6 };
 
+const ALL_MONTHS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+
+// How far a rule is searched for its next matching day before the series is
+// treated as finished: calendar days for a filtered daily rule, months or
+// years for a monthly or yearly one. A rule that can never match, such as
+// BYMONTH=2;BYMONTHDAY=31, ends there instead of looping.
+const DAY_SEARCH_LIMIT = 20000;
+const PERIOD_SEARCH_LIMIT = 1000;
+
+const list = value => (Array.isArray(value) ? value : []);
+const daysInMonth = (year, month) => new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
+
+// An expansion cut short by MAX_OCCURRENCES_HARD_LIMIT is reported once per
+// process rather than on every render
+let occurrenceLimitWarned = false;
+function warnOccurrenceLimit(eventId) {
+  if (occurrenceLimitWarned) {
+    return;
+  }
+  occurrenceLimitWarned = true;
+  console.warn(
+    `RecurrenceEngineV2: expansion of event ${eventId} stopped at ${RecurrenceEngineV2.MAX_OCCURRENCES_HARD_LIMIT} occurrences before the end of the range; results are truncated`
+  );
+}
+
 // An expansion cut short by MAX_ITERATIONS_HARD_LIMIT is reported once per
 // process rather than on every render
 let iterationLimitWarned = false;
@@ -106,13 +131,15 @@ export class RecurrenceEngineV2 {
     const state = {
       currentDate: new Date(event.start),
       count: 0,
-      stuckIterations: 0
+      stuckIterations: 0,
+      anchor: this._anchor(event.start, timezone)
     };
 
     this.seekToRange(state, rule, rangeStart, rangeEnd, timezone);
 
     // Expand occurrences
     let iterations = 0;
+    let finished = false;
     while (
       state.currentDate <= rangeEnd &&
       occurrences.length < maxOccurrences &&
@@ -141,6 +168,7 @@ export class RecurrenceEngineV2 {
       if (state.currentDate.getTime() <= previousTimestamp) {
         state.stuckIterations++;
         if (state.stuckIterations >= 3) {
+          finished = true;
           break;
         }
       } else {
@@ -149,11 +177,13 @@ export class RecurrenceEngineV2 {
 
       // Check COUNT limit
       if (rule.count && state.count >= rule.count) {
+        finished = true;
         break;
       }
 
       // Check UNTIL limit
       if (rule.until && state.currentDate > rule.until) {
+        finished = true;
         break;
       }
     }
@@ -164,6 +194,15 @@ export class RecurrenceEngineV2 {
       occurrences.length < maxOccurrences
     ) {
       warnIterationLimit(event.id);
+    }
+
+    if (
+      !finished &&
+      maxOccurrences === RecurrenceEngineV2.MAX_OCCURRENCES_HARD_LIMIT &&
+      occurrences.length >= maxOccurrences &&
+      state.currentDate <= rangeEnd
+    ) {
+      warnOccurrenceLimit(event.id);
     }
 
     // Cache results
@@ -299,7 +338,8 @@ export class RecurrenceEngineV2 {
     const state = {
       currentDate: new Date(event.start),
       count: 0,
-      stuckIterations: 0
+      stuckIterations: 0,
+      anchor: this._anchor(event.start, timezone)
     };
     if (Number.isNaN(state.currentDate.getTime()) || window.startMs > window.endMs) {
       return;
@@ -576,7 +616,10 @@ export class RecurrenceEngineV2 {
     }
     switch (rule.freq) {
       case 'DAILY':
-        return rule.byHour && rule.byHour.length > 0 ? 0 : interval * DAY;
+        // Day filters make the step irregular, and COUNT counts matches only
+        return (rule.byHour && rule.byHour.length > 0) || this._hasDayFilters(rule)
+          ? 0
+          : interval * DAY;
       case 'WEEKLY':
         return rule.byDay && rule.byDay.length > 0 ? 0 : 7 * interval * DAY;
       case 'HOURLY':
@@ -679,10 +722,10 @@ export class RecurrenceEngineV2 {
         return this.getNextWeekly(next, rule, timezone);
 
       case 'MONTHLY':
-        return this.getNextMonthly(next, rule, timezone);
+        return this.getNextMonthly(next, rule, timezone, _state);
 
       case 'YEARLY':
-        return this.getNextYearly(next, rule, timezone);
+        return this.getNextYearly(next, rule, timezone, _state);
 
       case 'HOURLY':
         next.setHours(next.getHours() + rule.interval);
@@ -704,10 +747,30 @@ export class RecurrenceEngineV2 {
   }
 
   /**
-   * Get next daily occurrence
+   * Get next daily occurrence.
+   *
+   * BYMONTH, BYMONTHDAY and BYDAY limit a daily rule to the days that match
+   * (RFC 5545 section 3.3.10), so FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR is every
+   * weekday. Returns an invalid date when no later day matches.
    */
   getNextDaily(date, rule, timezone) {
     const next = this._recurrenceDate(date, timezone);
+
+    if (this._hasDayFilters(rule)) {
+      // Search on calendar days alone and move the cursor once, so its time
+      // of day is carried over as it is for an unfiltered step
+      const day = new Date(Date.UTC(next.getFullYear(), next.getMonth(), next.getDate()));
+      let steps = 0;
+      do {
+        if (++steps > DAY_SEARCH_LIMIT) {
+          return new Date(NaN);
+        }
+        day.setUTCDate(day.getUTCDate() + rule.interval);
+      } while (!this._matchesDayFilters(day, rule));
+      next.setFullYear(day.getUTCFullYear(), day.getUTCMonth(), day.getUTCDate());
+      return new Date(next);
+    }
+
     next.setDate(next.getDate() + rule.interval);
 
     // Apply BYHOUR, BYMINUTE, BYSECOND if specified
@@ -760,139 +823,235 @@ export class RecurrenceEngineV2 {
   }
 
   /**
-   * Get next monthly occurrence with complex patterns
+   * Get next monthly occurrence.
+   *
+   * Each month the rule lands on has a set of days (see _periodDays): the
+   * next one after the cursor is taken, moving on INTERVAL months at a time
+   * past months that have none. A rule on the 31st therefore skips the
+   * shorter months, as RFC 5545 requires, rather than drifting.
+   * @param {Date} date - Current occurrence
+   * @param {Object} rule - Parsed recurrence rule
+   * @param {string} [timezone] - Recurrence timezone
+   * @param {Object} [state] - Expansion state; `anchor` holds DTSTART's month and day
+   * @returns {Date} Next occurrence, or an invalid date when there is none
    */
-  getNextMonthly(date, rule, timezone) {
+  getNextMonthly(date, rule, timezone, state = {}) {
     const next = this._recurrenceDate(date, timezone);
+    const anchor = state.anchor || { month: next.getMonth(), day: next.getDate() };
+    const today = next.getDate();
+    let year = next.getFullYear();
+    let month = next.getMonth();
 
-    if (rule.byMonthDay && rule.byMonthDay.length > 0) {
-      // Specific day(s) of month
-      const targetDays = rule.byMonthDay.sort((a, b) => a - b);
-      const currentDay = next.getDate();
-
-      let targetDay = targetDays.find(d => d > currentDay);
-      if (targetDay) {
-        // Found a day in current month
-        next.setDate(targetDay);
-      } else {
-        targetDay = targetDays[0];
-        if (targetDay < 0) {
-          // Counted from the end of the month (-1 is the last day). Move to
-          // the first so the month step cannot overflow from a 31st.
-          next.setDate(1);
-          next.setMonth(next.getMonth() + rule.interval);
-          const lastDay = new Date(
-            Date.UTC(next.getFullYear(), next.getMonth() + 1, 0)
-          ).getUTCDate();
-          next.setDate(Math.max(1, lastDay + targetDay + 1));
-        } else {
-          // Move to next month
-          next.setMonth(next.getMonth() + rule.interval);
-          next.setDate(targetDay);
-        }
+    let days = this._periodDays(year, month, rule, anchor).filter(entry => entry.day > today);
+    for (let skipped = 0; days.length === 0; skipped++) {
+      if (skipped >= PERIOD_SEARCH_LIMIT) {
+        return new Date(NaN);
       }
-    } else if (rule.byDay && rule.byDay.length > 0) {
-      // Nth weekday of month (e.g., "2nd Tuesday"). Accepts the string
-      // format from RRuleParser ("MO", "2TU", "-1FR") and { nth, weekday }.
-      const byDay = rule.byDay[0];
-      const parsed = RRuleParser.parseByDayToken(byDay);
-      if (!parsed) {
-        throw new RangeError(this._invalidWeekdayMessage(byDay));
-      }
-
-      // Move to the first so the month step cannot overflow from a 29th-31st
-      next.setDate(1);
-      next.setMonth(next.getMonth() + rule.interval);
-      this.setToNthWeekdayOfMonth(next, parsed.weekday, parsed.nth || 1);
-    } else if (rule.bySetPos && rule.bySetPos.length > 0) {
-      // BYSETPOS selects from the set of candidates generated by other BY* rules
-      next.setMonth(next.getMonth() + rule.interval);
-      next.setDate(1);
-
-      const candidates = [];
-
-      if (rule.byDay && rule.byDay.length > 0) {
-        // Generate all matching weekday occurrences in the month
-        const targetDays = this._weekdayTargets(rule);
-        const lastDay = new Date(Date.UTC(next.getFullYear(), next.getMonth() + 1, 0)).getUTCDate();
-        for (let d = 1; d <= lastDay; d++) {
-          const date = new Date(Date.UTC(next.getFullYear(), next.getMonth(), d));
-          if (targetDays.includes(date.getUTCDay())) {
-            candidates.push(d);
-          }
-        }
-      }
-
-      // Apply BYSETPOS indices (1-based, negative from end)
-      const selectedDays = [];
-      for (const pos of rule.bySetPos) {
-        const index = pos > 0 ? pos - 1 : candidates.length + pos;
-        if (index >= 0 && index < candidates.length) {
-          selectedDays.push(candidates[index]);
-        }
-      }
-
-      if (selectedDays.length > 0) {
-        next.setDate(selectedDays[0]);
-      }
-    } else {
-      // Same day of next month
-      const currentDay = next.getDate();
-      next.setMonth(next.getMonth() + rule.interval);
-
-      // Handle month-end edge cases
-      const lastDay = new Date(Date.UTC(next.getFullYear(), next.getMonth() + 1, 0)).getUTCDate();
-      if (currentDay > lastDay) {
-        next.setDate(lastDay);
-      }
+      month += rule.interval;
+      year += Math.floor(month / 12);
+      month %= 12;
+      days = this._periodDays(year, month, rule, anchor);
     }
 
+    next.setFullYear(year, month, days[0].day);
     return new Date(next);
   }
 
   /**
-   * Get next yearly occurrence
+   * Get next yearly occurrence.
+   *
+   * Works like getNextMonthly with the year as the period, so a rule can
+   * yield several days a year (BYMONTH=1,7), the nth weekday of a month
+   * (BYMONTH=11;BYDAY=4TH) or of the year (BYDAY=20MO), and a series on
+   * 29 February recurs in leap years only. BYWEEKNO is not supported.
+   * @param {Date} date - Current occurrence
+   * @param {Object} rule - Parsed recurrence rule
+   * @param {string} [timezone] - Recurrence timezone
+   * @param {Object} [state] - Expansion state; `anchor` holds DTSTART's month and day
+   * @returns {Date} Next occurrence, or an invalid date when there is none
    */
-  getNextYearly(date, rule, timezone) {
+  getNextYearly(date, rule, timezone, state = {}) {
     const next = this._recurrenceDate(date, timezone);
+    const anchor = state.anchor || { month: next.getMonth(), day: next.getDate() };
+    const today = next.getMonth() * 100 + next.getDate();
+    let year = next.getFullYear();
 
-    if (rule.byMonth && rule.byMonth.length > 0) {
-      const currentMonth = next.getMonth();
-      const targetMonth = rule.byMonth.find(m => m - 1 > currentMonth);
-
-      if (targetMonth) {
-        // Found month in current year
-        next.setMonth(targetMonth - 1);
-      } else {
-        // Move to next year
-        next.setFullYear(next.getFullYear() + rule.interval);
-        next.setMonth(rule.byMonth[0] - 1);
+    let days = this._periodDays(year, null, rule, anchor).filter(
+      entry => entry.month * 100 + entry.day > today
+    );
+    for (let skipped = 0; days.length === 0; skipped++) {
+      if (skipped >= PERIOD_SEARCH_LIMIT) {
+        return new Date(NaN);
       }
-
-      // Apply BYMONTHDAY if specified
-      if (rule.byMonthDay && rule.byMonthDay.length > 0) {
-        next.setDate(rule.byMonthDay[0]);
-      }
-    } else if (rule.byYearDay && rule.byYearDay.length > 0) {
-      // Nth day of year
-      next.setFullYear(next.getFullYear() + rule.interval);
-      const yearDay = rule.byYearDay[0];
-
-      if (yearDay > 0) {
-        // Count from start of year
-        next.setMonth(0, 1);
-        next.setDate(yearDay);
-      } else {
-        // Count from end of year
-        next.setMonth(11, 31);
-        next.setDate(next.getDate() + yearDay + 1);
-      }
-    } else {
-      // Same date next year
-      next.setFullYear(next.getFullYear() + rule.interval);
+      year += rule.interval;
+      days = this._periodDays(year, null, rule, anchor);
     }
 
+    next.setFullYear(year, days[0].month, days[0].day);
     return new Date(next);
+  }
+
+  /**
+   * The days a monthly or yearly rule selects in one period, in order.
+   *
+   * Follows the RFC 5545 expansion table: BYMONTH limits a monthly rule and
+   * expands a yearly one; BYMONTHDAY and BYYEARDAY accept negative values
+   * counted from the end; BYDAY takes every listed weekday, or the nth one
+   * when it carries an ordinal, counted within the month (within the year
+   * for a yearly rule without BYMONTH); the BY parts combine by
+   * intersection and BYSETPOS then picks from the result. Without
+   * BYMONTHDAY, BYYEARDAY or BYDAY the day (and for a yearly rule without
+   * BYMONTH the month) comes from DTSTART.
+   * @param {number} year - Calendar year
+   * @param {number|null} month - Month (0-11) for a monthly rule, null for a yearly one
+   * @param {Object} rule - Parsed recurrence rule
+   * @param {{month: number, day: number}} anchor - DTSTART's month and day
+   * @returns {Array<{month: number, day: number}>} Selected days in calendar order
+   * @private
+   */
+  _periodDays(year, month, rule, anchor) {
+    const byMonth = list(rule.byMonth);
+    const byMonthDay = list(rule.byMonthDay);
+    const byYearDay = month === null ? list(rule.byYearDay) : [];
+    const byDay = this._byDayEntries(rule);
+    const plain = byMonthDay.length === 0 && byYearDay.length === 0 && byDay.length === 0;
+
+    let months;
+    if (month !== null) {
+      months = byMonth.length > 0 && !byMonth.includes(month + 1) ? [] : [month];
+    } else if (byMonth.length > 0) {
+      months = [...new Set(byMonth.map(value => value - 1))].sort((a, b) => a - b);
+    } else {
+      months = plain ? [anchor.month] : ALL_MONTHS;
+    }
+
+    const countInYear = month === null && byMonth.length === 0;
+    const yearStart = Date.UTC(year, 0, 1);
+    const yearLength = Math.round((Date.UTC(year + 1, 0, 1) - yearStart) / DAY);
+
+    const days = [];
+    for (const current of months) {
+      const monthLength = daysInMonth(year, current);
+      for (let day = 1; day <= monthLength; day++) {
+        if (plain) {
+          if (day === anchor.day) {
+            days.push({ month: current, day });
+          }
+          continue;
+        }
+        if (
+          byMonthDay.length > 0 &&
+          !byMonthDay.includes(day) &&
+          !byMonthDay.includes(day - monthLength - 1)
+        ) {
+          continue;
+        }
+        const time = Date.UTC(year, current, day);
+        const dayOfYear = Math.round((time - yearStart) / DAY) + 1;
+        if (
+          byYearDay.length > 0 &&
+          !byYearDay.includes(dayOfYear) &&
+          !byYearDay.includes(dayOfYear - yearLength - 1)
+        ) {
+          continue;
+        }
+        if (byDay.length > 0) {
+          const weekday = new Date(time).getUTCDay();
+          const position = countInYear ? dayOfYear : day;
+          const length = countInYear ? yearLength : monthLength;
+          const fromStart = Math.floor((position - 1) / 7) + 1;
+          const fromEnd = -(Math.floor((length - position) / 7) + 1);
+          const matches = byDay.some(
+            entry =>
+              entry.weekday === weekday &&
+              (entry.nth === null || entry.nth === fromStart || entry.nth === fromEnd)
+          );
+          if (!matches) {
+            continue;
+          }
+        }
+        days.push({ month: current, day });
+      }
+    }
+
+    const bySetPos = list(rule.bySetPos);
+    if (bySetPos.length === 0) {
+      return days;
+    }
+    const picked = new Set(
+      bySetPos.map(position => (position > 0 ? position - 1 : days.length + position))
+    );
+    return days.filter((_, index) => picked.has(index));
+  }
+
+  /**
+   * BYDAY as weekday numbers with their ordinals, parsed once per rule.
+   * Accepts the string format from RRuleParser ("MO", "2TU", "-1FR") and
+   * { nth, weekday }.
+   * @param {Object} rule - Parsed recurrence rule
+   * @returns {Array<{weekday: number, nth: number|null}>}
+   * @throws {RangeError} If an entry does not name a weekday
+   * @private
+   */
+  _byDayEntries(rule) {
+    if (!rule._byDayEntries) {
+      rule._byDayEntries = list(rule.byDay).map(byDay => {
+        const parsed = RRuleParser.parseByDayToken(byDay);
+        if (!parsed) {
+          throw new RangeError(this._invalidWeekdayMessage(byDay));
+        }
+        return { weekday: WEEKDAYS[parsed.weekday], nth: parsed.nth };
+      });
+    }
+    return rule._byDayEntries;
+  }
+
+  /**
+   * Whether a daily rule is limited to certain days
+   * @private
+   */
+  _hasDayFilters(rule) {
+    return (
+      list(rule.byMonth).length > 0 ||
+      list(rule.byMonthDay).length > 0 ||
+      list(rule.byDay).length > 0
+    );
+  }
+
+  /**
+   * Whether a calendar day passes a daily rule's BYMONTH, BYMONTHDAY and
+   * BYDAY parts. Ordinals on BYDAY have no meaning for a daily rule and
+   * are ignored.
+   * @param {Date} day - The day, as a UTC midnight
+   * @param {Object} rule - Parsed recurrence rule
+   * @returns {boolean}
+   * @private
+   */
+  _matchesDayFilters(day, rule) {
+    const byMonth = list(rule.byMonth);
+    if (byMonth.length > 0 && !byMonth.includes(day.getUTCMonth() + 1)) {
+      return false;
+    }
+    const byMonthDay = list(rule.byMonthDay);
+    if (byMonthDay.length > 0) {
+      const date = day.getUTCDate();
+      const monthLength = daysInMonth(day.getUTCFullYear(), day.getUTCMonth());
+      if (!byMonthDay.includes(date) && !byMonthDay.includes(date - monthLength - 1)) {
+        return false;
+      }
+    }
+    const byDay = this._byDayEntries(rule);
+    return byDay.length === 0 || byDay.some(entry => entry.weekday === day.getUTCDay());
+  }
+
+  /**
+   * DTSTART's month and day in the recurrence zone, which a rule without
+   * BYMONTHDAY or BYDAY recurs on
+   * @private
+   */
+  _anchor(start, timezone) {
+    const date = this._recurrenceDate(start, timezone);
+    return { month: date.getMonth(), day: date.getDate() };
   }
 
   /**
