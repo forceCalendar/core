@@ -1,6 +1,12 @@
 import { Event } from './Event.js';
 import { DateUtils } from '../calendar/DateUtils.js';
 import { RecurrenceEngineV2 } from './RecurrenceEngineV2.js';
+import {
+  occurrenceTimes,
+  seriesAnchor,
+  toInstant,
+  toWallClockOccurrence
+} from './recurrenceBridge.js';
 import { PerformanceOptimizer } from '../performance/PerformanceOptimizer.js';
 import { ConflictDetector } from '../conflicts/ConflictDetector.js';
 import { TimezoneManager } from '../timezone/TimezoneManager.js';
@@ -313,13 +319,14 @@ export class EventStore {
     if (!master || Number.isNaN(parsed.occurrenceStart.getTime())) {
       return null;
     }
-    // A DST adjustment can move an occurrence away from the stepped
-    // instant, so expand a day either side and match on the id
-    const occurrences = this.expandRecurringEvent(
+    // The id encodes the occurrence's wall-clock start in the series' own
+    // zone, so bracket it there (a day either side) and match on the id
+    const zone = master.timeZone || timezone || this.defaultTimezone;
+    const occurrences = this._expandSeries(
       master,
-      DateUtils.addDays(parsed.occurrenceStart, -1),
-      DateUtils.addDays(parsed.occurrenceStart, 1),
-      timezone
+      toInstant(DateUtils.addDays(parsed.occurrenceStart, -1), zone),
+      toInstant(DateUtils.addDays(parsed.occurrenceStart, 1), zone),
+      zone
     );
     return occurrences.find(occurrence => occurrence.id === occurrenceId) || null;
   }
@@ -884,20 +891,43 @@ export class EventStore {
 
     timezone = timezone || this.defaultTimezone;
 
-    // Expand in the event's timezone for accurate recurrence calculation
-    const eventTimezone = event.timeZone || timezone;
+    // The range is wall clock in the query timezone, like getEventsInRange's
+    return this._expandSeries(
+      event,
+      toInstant(rangeStart, timezone),
+      toInstant(rangeEnd, timezone),
+      event.timeZone || timezone
+    );
+  }
+
+  /**
+   * Expand a recurring event over a range of instants.
+   *
+   * The series is anchored on the event's true start instant and stepped in
+   * the event's own zone, so its wall-clock time there is kept across DST
+   * changes whatever zone the host runs in. Each occurrence is then brought
+   * back to the wall-clock form every other Event uses.
+   * @param {Event} event - The recurring master
+   * @param {Date} rangeStartUTC - Start of the range (instant)
+   * @param {Date} rangeEndUTC - End of the range (instant)
+   * @param {string} eventTimezone - Zone the series is expanded in
+   * @returns {Event[]} Occurrences overlapping the range
+   * @private
+   */
+  _expandSeries(event, rangeStartUTC, rangeEndUTC, eventTimezone) {
+    const anchor = seriesAnchor(event);
 
     // The engine selects occurrences by start, so look back one event
     // duration to catch occurrences that began before the range but overlap it
-    const duration = Math.max(0, event.end - event.start);
-    const expandStart = new Date(rangeStart.getTime() - duration);
-    const occurrences = this.recurrenceEngine.expandEvent(event, expandStart, rangeEnd, {
+    const duration = Math.max(0, anchor.end - anchor.start);
+    const expandStart = new Date(rangeStartUTC.getTime() - duration);
+    const occurrences = this.recurrenceEngine.expandEvent(anchor, expandStart, rangeEndUTC, {
       timezone: eventTimezone
     });
 
     const expanded = [];
     for (const occurrence of occurrences) {
-      if (occurrence.end < rangeStart || occurrence.start > rangeEnd) {
+      if (occurrence.end < rangeStartUTC || occurrence.start > rangeEndUTC) {
         continue;
       }
       expanded.push(this._createOccurrence(event, occurrence, eventTimezone, expanded.length));
@@ -909,21 +939,26 @@ export class EventStore {
   /**
    * Build the Event instance for one occurrence of a recurring master.
    * @param {Event} event - The recurring master
-   * @param {{start: Date, end: Date, timezone?: string}} occurrence - Engine occurrence
+   * @param {{start: Date, end: Date, timezone?: string}} occurrence - Engine occurrence (instants)
    * @param {string} eventTimezone - Timezone the series was expanded in
    * @param {number} index - Position within the current expansion
    * @returns {Event} Occurrence event
    * @private
    */
   _createOccurrence(event, occurrence, eventTimezone, index) {
-    const occurrenceStart = new Date(occurrence.start);
+    const zone = occurrence.timezone || eventTimezone;
+    const endZone =
+      event.endTimeZone && event.endTimeZone !== event.timeZone ? event.endTimeZone : zone;
+    const times = occurrenceTimes(occurrence, event, zone);
+    const occurrenceStart = times.start;
     const id = Event.occurrenceId(event.id, occurrenceStart);
 
     const occurrenceEvent = event.clone({
       id,
       start: occurrenceStart,
-      end: new Date(occurrence.end),
-      timeZone: occurrence.timezone || eventTimezone,
+      end: times.end,
+      timeZone: zone,
+      endTimeZone: endZone,
       metadata: {
         ...event.metadata,
         recurringEventId: event.id,
@@ -932,6 +967,13 @@ export class EventStore {
       }
     });
 
+    if (!times.wholeDays) {
+      // Keep the engine's exact instants rather than re-deriving them from
+      // the wall clock, which is ambiguous next to a DST change. All-day
+      // occurrences are whole days, which Event derives from the wall clock.
+      occurrenceEvent.startUTC = times.startUTC;
+      occurrenceEvent.endUTC = times.endUTC;
+    }
     occurrenceEvent.isOccurrence = true;
     occurrenceEvent.recurringEventId = event.id;
     occurrenceEvent.occurrenceStart = new Date(occurrenceStart);
@@ -945,9 +987,14 @@ export class EventStore {
    * Occurrences come one at a time from the store's recurrence engine
    * (RecurrenceEngineV2 by default), so taking the next few occurrences of
    * an open-ended series does not expand the series. `after` and `before`
-   * are exclusive unless `inclusive` is set; see
+   * are instants, exclusive unless `inclusive` is set; see
    * RecurrenceEngineV2.iterateOccurrences for the full semantics. The
    * expansion timezone defaults to the event's, then the store's.
+   *
+   * Occurrences come back in the same form as stored events: `start` and
+   * `end` are wall clock in the expansion timezone, `startUTC` and `endUTC`
+   * are the instants, and `id` is the occurrence id that
+   * {@link EventStore#getOccurrence} resolves.
    *
    * @example
    * for (const occurrence of store.iterateOccurrences('standup', { after: new Date() })) {
@@ -961,8 +1008,14 @@ export class EventStore {
    * @throws {Error} If no event with the ID exists
    */
   iterateOccurrences(eventId, options = {}) {
+    // Resolve the event and validate the window now, not on the first pull
     const query = this._occurrenceQuery(eventId, options);
-    return this.recurrenceEngine.iterateOccurrences(query.event, query.options);
+    const occurrences = this.recurrenceEngine.iterateOccurrences(query.anchor, query.options);
+    return (function* wallClockOccurrences() {
+      for (const occurrence of occurrences) {
+        yield toWallClockOccurrence(occurrence, query.event, query.options.timezone);
+      }
+    })();
   }
 
   /**
@@ -981,7 +1034,8 @@ export class EventStore {
    */
   getNextOccurrence(eventId, after = null, options = {}) {
     const query = this._occurrenceQuery(eventId, options);
-    return this.recurrenceEngine.nextOccurrence(query.event, after, query.options);
+    const occurrence = this.recurrenceEngine.nextOccurrence(query.anchor, after, query.options);
+    return occurrence && toWallClockOccurrence(occurrence, query.event, query.options.timezone);
   }
 
   /**
@@ -1000,7 +1054,9 @@ export class EventStore {
    */
   takeOccurrences(eventId, count, options = {}) {
     const query = this._occurrenceQuery(eventId, options);
-    return this.recurrenceEngine.takeOccurrences(query.event, count, query.options);
+    return this.recurrenceEngine
+      .takeOccurrences(query.anchor, count, query.options)
+      .map(occurrence => toWallClockOccurrence(occurrence, query.event, query.options.timezone));
   }
 
   /**
@@ -1008,7 +1064,7 @@ export class EventStore {
    * the timezone defaulted as expandRecurringEvent does
    * @param {string} eventId - The event ID
    * @param {Object} options - Caller options
-   * @returns {{ event: Event, options: Object }}
+   * @returns {{ event: Event, anchor: Object, options: Object }}
    * @throws {Error} If no event with the ID exists
    * @private
    */
@@ -1020,6 +1076,8 @@ export class EventStore {
     }
     return {
       event,
+      // The engine works on instants; results are converted back per occurrence
+      anchor: seriesAnchor(event),
       options: { ...options, timezone: options.timezone || event.timeZone || this.defaultTimezone }
     };
   }

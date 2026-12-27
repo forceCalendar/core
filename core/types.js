@@ -393,10 +393,10 @@
  * @property {string} id - Occurrence ID (`<eventId>_<startTimestamp>` for recurring events)
  * @property {string} [recurringEventId] - ID of the parent recurring event
  * @property {string} title - Event title
- * @property {Date} start - Occurrence start date
- * @property {Date} end - Occurrence end date
- * @property {Date} [startUTC] - Occurrence start in UTC
- * @property {Date} [endUTC] - Occurrence end in UTC
+ * @property {Date} start - Occurrence start: an instant from RecurrenceEngineV2 itself, wall clock in `timezone` from Calendar, EventStore and EnhancedCalendar
+ * @property {Date} end - Occurrence end, in the same form as `start`
+ * @property {Date} [startUTC] - Occurrence start instant
+ * @property {Date} [endUTC] - Occurrence end instant
  * @property {string} timezone - Timezone the occurrence was expanded in
  * @property {Date} [originalStart] - Start of the series (DTSTART)
  * @property {boolean} allDay - Whether the event is all-day
