@@ -144,7 +144,7 @@ export class EnhancedCalendar extends Calendar {
       const duration = Math.max(0, anchor.end - anchor.start);
       const expandStart = new Date(rangeStartUTC.getTime() - duration);
       const occurrences = this.recurrenceEngine.expandEvent(anchor, expandStart, rangeEndUTC, {
-        maxOccurrences: options.maxOccurrences || 365,
+        maxOccurrences: options.maxOccurrences || RecurrenceEngineV2.MAX_OCCURRENCES_HARD_LIMIT,
         includeModified: options.includeModified !== false,
         includeCancelled: options.includeCancelled || false,
         timezone,
@@ -328,7 +328,8 @@ export class EnhancedCalendar extends Calendar {
     const occurrences = this.recurrenceEngine.expandEvent(
       seriesAnchor(event),
       toInstant(dateRange.start, event.timeZone),
-      toInstant(dateRange.end, event.timeZone)
+      toInstant(dateRange.end, event.timeZone),
+      { maxOccurrences: RecurrenceEngineV2.MAX_OCCURRENCES_HARD_LIMIT }
     );
 
     // Apply modifications to each

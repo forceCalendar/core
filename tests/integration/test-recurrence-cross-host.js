@@ -63,15 +63,24 @@ if (!mode) {
         date.setDate(new Date(date.getFullYear(), date.getMonth() + 1, 0).getDate());
     });
     for (const ordinal of [2, -1]) {
+        // The Friday of DTSTART's own month counts when it is still ahead
         add(`FREQ=MONTHLY;BYDAY=${ordinal}FR`, start, 36, date => {
-            date.setDate(1); date.setMonth(date.getMonth() + 1);
-            if (ordinal > 0) {
-                while (date.getDay() !== 5) date.setDate(date.getDate() + 1);
-                date.setDate(date.getDate() + 7);
-            } else {
-                date.setDate(new Date(date.getFullYear(), date.getMonth() + 1, 0).getDate());
-                while (date.getDay() !== 5) date.setDate(date.getDate() - 1);
-            }
+            const from = date.getDate();
+            const month = date.getMonth();
+            const toFriday = () => {
+                if (ordinal > 0) {
+                    date.setDate(1);
+                    while (date.getDay() !== 5) date.setDate(date.getDate() + 1);
+                    date.setDate(date.getDate() + 7);
+                } else {
+                    date.setDate(new Date(date.getFullYear(), date.getMonth() + 1, 0).getDate());
+                    while (date.getDay() !== 5) date.setDate(date.getDate() - 1);
+                }
+            };
+            toFriday();
+            if (date.getMonth() === month && date.getDate() > from) return;
+            date.setDate(1); date.setMonth(month + 1);
+            toFriday();
         });
     }
     add('FREQ=YEARLY', start, 5, date => date.setFullYear(date.getFullYear() + 1));
@@ -82,7 +91,9 @@ if (!mode) {
         date.setDate(15);
     });
     add('FREQ=YEARLY;BYYEARDAY=-1', start, 5, date => {
-        date.setFullYear(date.getFullYear() + 1); date.setMonth(11, 31);
+        // 31 December of DTSTART's own year counts when it is still ahead
+        if (date.getMonth() === 11 && date.getDate() === 31) date.setFullYear(date.getFullYear() + 1);
+        date.setMonth(11, 31);
     });
     for (const [month, day] of [[2, 10], [10, 3], [3, 7], [9, 6]]) {
         const transition = new Date(2024, month, day, 1, 59, 58, 250);

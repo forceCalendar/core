@@ -921,8 +921,10 @@ export class EventStore {
     // duration to catch occurrences that began before the range but overlap it
     const duration = Math.max(0, anchor.end - anchor.start);
     const expandStart = new Date(rangeStartUTC.getTime() - duration);
+    // The range bounds the expansion, so only the engine's hard limit caps it
     const occurrences = this.recurrenceEngine.expandEvent(anchor, expandStart, rangeEndUTC, {
-      timezone: eventTimezone
+      timezone: eventTimezone,
+      maxOccurrences: RecurrenceEngineV2.MAX_OCCURRENCES_HARD_LIMIT
     });
 
     const expanded = [];

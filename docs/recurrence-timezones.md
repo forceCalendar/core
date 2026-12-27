@@ -73,7 +73,8 @@ host-independent.
 The supported RRULE fields and their existing selection behavior are retained;
 this change does not add RFC 5545 feature completeness or redefine month-end
 selection. The legacy RecurrenceEngine remains unchanged apart from an optional
-internal transition lookup used by V2's shared arithmetic seek.
+internal transition lookup used by V2's shared arithmetic seek. Which days a
+rule selects is described in [recurrence-rules.md](recurrence-rules.md).
 
 Stepping helpers such as getNextDate now reject an unknown explicit timezone,
 consistent with using that timezone for calendar arithmetic. Previously these
